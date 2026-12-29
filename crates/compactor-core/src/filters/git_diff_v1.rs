@@ -197,9 +197,11 @@ fn parse_diff_files<'a>(lines: &[&'a str]) -> Option<Vec<DiffFile<'a>>> {
         }
 
         if let Some(hunk) = current_hunk.as_mut() {
-            if line.starts_with('+') && !line.starts_with("+++ ") {
+            // File headers precede the hunk. "+++ " inside it is an added
+            // line whose contents start with "++ ", not a new path.
+            if line.starts_with('+') {
                 hunk.added += 1;
-            } else if line.starts_with('-') && !line.starts_with("--- ") {
+            } else if line.starts_with('-') {
                 hunk.removed += 1;
             }
             hunk.lines.push(line);
@@ -287,6 +289,97 @@ fn render_compact_hunk(out: &mut String, file_index: usize, hunk_index: usize, h
         }
     }
     omitted
+}
+
+fn range_length(text: &str, sign: char) -> Option<usize> {
+    let value = text.strip_prefix(sign)?;
+    let (start, len) = value.split_once(',').unwrap_or((value, "1"));
+    start.parse::<usize>().ok()?;
+    len.parse().ok()
+}
+
+// git show also accepts objects, tags, combined diffs, notes and locally
+// configured pretty formats. Only recognize complete two-sided text patches.
+// Hunk payload is not allowed to impersonate metadata or fall off the end.
+fn complete_text_patch(patch: &str) -> Option<()> {
+    let mut remaining = None;
+    let mut in_file = false;
+    let mut paths = 0;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            if in_file && remaining != Some((0usize, 0usize)) {
+                return None;
+            }
+            in_file = true;
+            paths = 0;
+            remaining = None;
+        } else if let Some(hunk) = line.strip_prefix("@@ ") {
+            if paths != 2 || remaining.is_some_and(|v| v != (0, 0)) {
+                return None;
+            }
+            let (ranges, _) = hunk.split_once(" @@")?;
+            let (old, new) = ranges.split_once(' ')?;
+            remaining = Some((range_length(old, '-')?, range_length(new, '+')?));
+        } else if let Some((old, new)) = remaining.as_mut() {
+            match line.as_bytes().first()? {
+                b' ' => {
+                    *old = old.checked_sub(1)?;
+                    *new = new.checked_sub(1)?;
+                }
+                b'-' => *old = old.checked_sub(1)?,
+                b'+' => *new = new.checked_sub(1)?,
+                b'\\' if line == "\\ No newline at end of file" => {}
+                _ => return None,
+            }
+        } else if paths == 0 && line.starts_with("--- ") {
+            paths = 1;
+        } else if paths == 1 && line.starts_with("+++ ") {
+            paths = 2;
+        } else if paths != 0
+            || !["index ", "new file mode ", "deleted file mode "]
+                .iter()
+                .any(|s| line.starts_with(s))
+        {
+            return None;
+        }
+    }
+    (in_file && remaining == Some((0, 0))).then_some(())
+}
+
+// A default, single-commit git show. Preserve the entire commit message
+// verbatim, and number recall ranges relative to the original diff blocks.
+pub fn apply_show(request: &TransformRequest) -> TransformResponse {
+    let keep = || TransformResponse::keep(&request.filter, "not-single-commit-patch");
+    if request.exit_code != Some(0) || !request.stderr.is_empty() {
+        return keep();
+    }
+    let Some(start) = request.stdout.find("\ndiff --git ").map(|i| i + 1) else {
+        return keep();
+    };
+    let (header, patch) = request.stdout.split_at(start);
+    let mut lines = header.lines();
+    let Some(hash) = lines.next().and_then(|s| s.strip_prefix("commit ")) else {
+        return keep();
+    };
+    if !matches!(hash.len(), 40 | 64)
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !lines.next().is_some_and(|s| s.starts_with("Author: "))
+        || !lines.next().is_some_and(|s| s.starts_with("Date: "))
+        || lines.next() != Some("")
+        || !lines.all(|s| s.is_empty() || s.starts_with("    "))
+        || request.stdout.contains(['\x1b', '\0'])
+        || complete_text_patch(patch).is_none()
+    {
+        return keep();
+    }
+    let mut result = apply(&TransformRequest {
+        stdout: patch.to_owned(),
+        ..request.clone()
+    });
+    if let Some(streams) = &mut result.streams {
+        streams.stdout.insert_str(0, header);
+    }
+    result
 }
 
 pub fn apply(request: &TransformRequest) -> TransformResponse {

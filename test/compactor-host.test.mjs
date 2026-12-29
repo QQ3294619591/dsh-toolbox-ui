@@ -16,12 +16,13 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { composeEntries, readProfilePatches as readHostProfilePatches } from '@deepseek-ai/dsh-app-boot'
 import { legSkipReason } from '../test-support/host-leg.mjs'
+import { decodeLines } from '../test-support/line-runs-decoder.mjs'
 import { decodeNavigationDisplay } from '../test-support/release-evaluation/navigation-decoder.mjs'
 import ToolboxPlugin, { OutputCompactorGateway } from '../lib/index.js'
 import { readCompactorConfig, readCompactorConfigFromPatch } from '../lib/compactor/config.js'
 import { renderForegroundText } from '../lib/compactor/post-execute.js'
 import { SUPPORTED_FILTERS, getFilterAdmission } from '../lib/compactor/registry.js'
-import { CompactorSidecarStore } from '../lib/compactor/sidecar.js'
+import { CompactorSidecarStore, selectFromSidecar } from '../lib/compactor/sidecar.js'
 import { detectHostVersion } from '../lib/compactor/host-version.js'
 import { createWasmCompactor } from '../lib/compactor/wasm-host.js'
 
@@ -412,47 +413,6 @@ async function runTurn(agent, text) {
   }
 }
 
-function decodeNavigationOutput(text) {
-  const lines = text.split('\n')
-  const out = []
-  let prefix = null
-  let joinWithColon = false
-  let start = 0
-  const header = lines[0]?.replace(/\r$/, '')
-  const kind = header?.startsWith('[paths:') ? 'files' : 'search'
-  if (header?.startsWith('[search:') || header?.startsWith('[paths:')) start = 1
-  for (let index = start; index < lines.length; index += 1) {
-    const rawLine = lines[index]
-    const carriageReturn = rawLine.endsWith('\r') ? '\r' : ''
-    const line = carriageReturn ? rawLine.slice(0, -1) : rawLine
-    if (line.startsWith('@file ')) {
-      prefix = line.slice(line.indexOf(' ') + 1)
-      joinWithColon = true
-      continue
-    }
-    if (line.startsWith('@dir ')) {
-      prefix = line.slice(line.indexOf(' ') + 1)
-      joinWithColon = false
-      continue
-    }
-    if (line === '@end') {
-      prefix = null
-      joinWithColon = false
-      continue
-    }
-    if (prefix === null) {
-      out.push(rawLine)
-      continue
-    }
-    if (kind === 'files') {
-      out.push(`${prefix}${line}${carriageReturn}`)
-      continue
-    }
-    const marker = line.startsWith('> ') || line.startsWith('  ') ? line.slice(0, 2) : ''
-    out.push(`${marker}${prefix}${joinWithColon ? ':' : ''}${line.slice(marker.length)}${carriageReturn}`)
-  }
-  return out.join('\n')
-}
 
 test('ToolboxPlugin mounts MCP, Skills, and OutputCompactor as isolated sibling sub-plugins', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-toolbox-siblings-'))
@@ -591,7 +551,7 @@ test('one navigation rule admits its verified template while preserving an unver
     .map(event => event.data.message.content[0].text)
   assert.equal(results.length, 2)
   assert.ok(Buffer.byteLength(results[0]) < Buffer.byteLength(raw))
-  assert.equal(decodeNavigationOutput(results[0]), raw)
+  assert.equal(decodeNavigationDisplay(results[0]), raw)
   assert.equal(results[1], raw)
   const stats = await fixture.gateway.stats()
   assert.equal(stats.replaced, 1)
@@ -1285,12 +1245,16 @@ test('background recall refresh failures are contained and exposed as diagnostic
   assert.equal(status.diagnostics[0]?.phase, 'availability')
 })
 
+// Direct docker logs is now reversible on both shells. Use a supported
+// compound command to exercise the sidecar-requiring presentation path.
+const TERMINAL_CLEAN_COMMAND = 'echo start && docker logs container-a'
+
 test('lossy cleanup preserves the complete response without recovery, including shadow size limits', { skip: SKIP_03 }, async (t) => {
   const raw = 'waiting for worker pool readiness...\n'.repeat(140)
   const fixture = await makeRealCompactorHost(t, {
     compactorConfig: { mode: 'active', filters: ['terminal-clean-v1'], recall: { enabled: false } },
     script: ['disabled', 'quota'].flatMap(id => [
-      toolCallResponse(id, 'pwsh', { command: 'docker logs container-a' }), textResponse('done'),
+      toolCallResponse(id, 'pwsh', { command: TERMINAL_CLEAN_COMMAND }), textResponse('done'),
     ]),
     pwshHandler: () => ({
       kind: 'foreground', exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 30_000,
@@ -1318,7 +1282,7 @@ test('mode change during commit cancels replacement, records no stale statistic,
     compactorConfig: { mode: 'active', filters: ['terminal-clean-v1'] },
     nativeToolAllow: ['pwsh', 'output_recall'],
     script: [
-      toolCallResponse('call-cleanup-failure', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('call-cleanup-failure', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('done'),
     ],
     pwshHandler: () => ({
@@ -1980,9 +1944,9 @@ test('shadow capacity preflight is read-only and predicts the quota eviction Act
     compactorConfig: { mode: 'shadow', filters: ['terminal-clean-v1'], recall },
     nativeToolAllow: ['pwsh', 'output_recall'],
     script: [
-      toolCallResponse('shadow-eviction', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('shadow-eviction', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('shadow done'),
-      toolCallResponse('active-eviction', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('active-eviction', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('active done'),
     ],
     pwshHandler: () => ({
@@ -2035,9 +1999,9 @@ test('full sidecar capacity rejects the same 8400-byte input in Shadow and Activ
     compactorConfig: { mode: 'shadow', filters: ['terminal-clean-v1'], recall },
     nativeToolAllow: ['pwsh', 'output_recall'],
     script: [
-      toolCallResponse('shadow-full', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('shadow-full', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('shadow done'),
-      toolCallResponse('active-full', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('active-full', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('active done'),
     ],
     pwshHandler: () => ({
@@ -2076,7 +2040,7 @@ test('unreadable sidecar capacity is reported distinctly from a later disk write
   const occupied = await makeRealCompactorHost(t, {
     compactorConfig: { mode: 'shadow', filters: ['terminal-clean-v1'], recall: { enabled: true } },
     script: [
-      toolCallResponse('unknown-capacity', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('unknown-capacity', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('done'),
     ],
     pwshHandler: () => ({
@@ -2102,7 +2066,7 @@ test('unreadable sidecar capacity is reported distinctly from a later disk write
     compactorConfig: { mode: 'active', filters: ['terminal-clean-v1'], recall: { enabled: true } },
     nativeToolAllow: ['pwsh', 'output_recall'],
     script: [
-      toolCallResponse('disk-failure', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('disk-failure', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('done'),
     ],
     pwshHandler: () => ({
@@ -2154,7 +2118,7 @@ test('Active rechecks capacity under the directory lock after preflight passed',
       }
     },
     script: [
-      toolCallResponse('lock-recheck', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('lock-recheck', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
       textResponse('done'),
     ],
     pwshHandler: () => ({
@@ -2604,11 +2568,15 @@ test('upgraded Active profiles select every built-in and still honor navigation 
   const hostVersion = detectHostVersion()
   const navigationAdmitted = hostVersion === '0.4.0-rc.1'
     || (process.platform === 'win32' && hostVersion === '0.3.0-rc.4')
-  const oldBuiltins = SUPPORTED_FILTERS.filter(id => id !== 'search-paths-v1' && id !== 'file-list-v1')
-  assert.equal(oldBuiltins.length, 28)
+  // Pin both historical lists, including their last member, as the registry grows.
+  const oldBuiltins = SUPPORTED_FILTERS.slice(0, 28)
+  assert.equal(oldBuiltins.at(-1), 'terminal-clean-v1')
+  const v241 = SUPPORTED_FILTERS.slice(0, 30)
+  assert.equal(v241.at(-1), 'file-list-v1')
   const configs = [
     ['fresh-active', [...SUPPORTED_FILTERS]],
     ['legacy-28', oldBuiltins],
+    ['legacy-30', v241],
     ['legacy-subset', ['pytest-v1']],
     ['legacy-empty', []],
   ]
@@ -2706,7 +2674,7 @@ test('upgraded Active profiles select every built-in and still honor navigation 
     },
   ]))
 
-  for (const name of ['legacy-28', 'legacy-subset', 'legacy-empty']) {
+  for (const name of ['legacy-28', 'legacy-30', 'legacy-subset', 'legacy-empty']) {
     assert.equal(results[name].search, fresh.search, `${name} must match fresh Active: ${JSON.stringify(summary)}`)
     assert.equal(results[name].files, fresh.files, `${name} must match fresh Active: ${JSON.stringify(summary)}`)
   }
@@ -3164,13 +3132,13 @@ test('real git grep and git ls-files outputs pass through DSH, WASM, and session
   assert.match(results[1], /@dir src\/feature\//)
   assert.ok(Buffer.byteLength(results[0]) < Buffer.byteLength(rawByCommand.get(commands.grep)))
   assert.ok(Buffer.byteLength(results[1]) < Buffer.byteLength(rawByCommand.get(commands.files)))
-  assert.equal(decodeNavigationOutput(results[0]), rawByCommand.get(commands.grep))
-  assert.equal(decodeNavigationOutput(results[1]), rawByCommand.get(commands.files))
+  assert.equal(decodeNavigationDisplay(results[0]), rawByCommand.get(commands.grep))
+  assert.equal(decodeNavigationDisplay(results[1]), rawByCommand.get(commands.files))
   assert.equal(results[2], rawByCommand.get(commands.patch), 'explicit patch requests must stay complete')
   assert.equal(results[3], rawByCommand.get(commands.stat), 'explicit file stats must stay complete')
   assert.equal(results[4], rawByCommand.get(commands.blob), 'git blob reads must stay protected')
-  assert.equal(decodeNavigationOutput(results[5]), rawByCommand.get(commands.grepColumn))
-  assert.equal(decodeNavigationOutput(results[6]), rawByCommand.get(commands.tree))
+  assert.equal(decodeNavigationDisplay(results[5]), rawByCommand.get(commands.grepColumn))
+  assert.equal(decodeNavigationDisplay(results[6]), rawByCommand.get(commands.tree))
   assert.ok(fixture.ctx.tools.get('output_recall'), 'enabled lossy rules keep the recall tool available')
   const stats = await fixture.gateway.stats()
   assert.equal(stats.replaced, 4)
@@ -3725,7 +3693,7 @@ test('real rg, grep, and Select-String outputs reach the final session display t
     const raw = rawByCommand.get(commands[index].command)
     assert.ok(raw.length > 0, commands[index].command)
     assert.ok(Buffer.byteLength(results[index]) < Buffer.byteLength(raw), commands[index].command)
-    assert.equal(decodeNavigationOutput(results[index]), raw, commands[index].command)
+    assert.equal(decodeNavigationDisplay(results[index]), raw, commands[index].command)
   }
   const stats = await fixture.gateway.stats()
   assert.equal(stats.replaced, commands.length)
@@ -3874,7 +3842,7 @@ test('real Bash and PowerShell host rendering survives the independent navigatio
     const raw = rawValue.stdout.text
     assert.ok(raw.length > 0, command.command)
     assert.ok(Buffer.byteLength(results[index]) < Buffer.byteLength(raw), command.command)
-    assert.equal(decodeNavigationOutput(results[index]), raw, command.command)
+    assert.equal(decodeNavigationDisplay(results[index]), raw, command.command)
     if (command.command.includes('--column')) {
       assert.match(raw, /:\d+:\d+:/, 'column output must survive the independent decoder')
     }
@@ -4078,6 +4046,21 @@ test('RC.1 native DSH shell executes every applicable navigation operation throu
       command: 'rg --files --sort path src/modules',
     },
   ]
+  if (process.platform === 'linux') {
+    commands.push(
+      { kind: 'files', templateId: 'find:files', command: "find src/modules -type f -name '*.ts'" },
+      { kind: 'files', templateId: 'ls:files', command: 'ls -1 src/modules/*/index.ts' },
+      { kind: 'files', templateId: 'ls:files', command: 'ls -1 flat' },
+      { kind: 'files', templateId: 'git:ls-tree-names', command: 'git ls-tree -r --name-status HEAD' },
+    )
+    if (await commandAvailable('fd', ['--version'])) {
+      commands.push({ kind: 'files', templateId: 'fd:files', command: 'fd -j 1 -t f -e ts . src/modules' })
+    }
+    if (await commandAvailable('ast-grep', ['--version'])) {
+      commands.push({ kind: 'search', templateId: 'ast-grep:search',
+        command: "ast-grep run -j 1 -l ts --heading never --color never -p 'export const $A = $B' src/modules" })
+    }
+  }
   const fixture = await makeRealCompactorHost(t, {
     compactorConfig: { mode: 'active', filters: ['search-paths-v1', 'file-list-v1'] },
     hostContext: { platform: process.platform, hostVersion: '0.4.0-rc.1' },
@@ -4089,6 +4072,10 @@ test('RC.1 native DSH shell executes every applicable navigation operation throu
       textResponse('rc1 navigation done'),
     ],
   })
+  if (process.platform === 'linux') {
+    await mkdir(join(fixture.dir, 'flat'))
+    for (let i = 0; i < 50; i++) await writeFile(join(fixture.dir, 'flat', 'model_' + i + '.dart'), '')
+  }
   for (let directory = 0; directory < 24; directory += 1) {
     const relative = join('src', 'modules', `pay-${String(directory).padStart(2, '0')}`)
     await mkdir(join(fixture.dir, relative), { recursive: true })
@@ -4119,12 +4106,12 @@ test('RC.1 native DSH shell executes every applicable navigation operation throu
         })).stdout
     assert.ok(Buffer.byteLength(raw) > 0, entry.command)
     assert.ok(Buffer.byteLength(results[index]) < Buffer.byteLength(raw), entry.command)
-    assert.equal(decodeNavigationOutput(results[index]), raw, entry.command)
+    assert.equal(decodeNavigationDisplay(results[index]), raw, entry.command)
   }
   const stats = await fixture.gateway.stats()
   assert.equal(stats.replaced, commands.length)
-  assert.equal(stats.byFilter['search-paths-v1']?.replaced, 3)
-  assert.equal(stats.byFilter['file-list-v1']?.replaced, 3)
+  assert.equal(stats.byFilter['search-paths-v1']?.replaced, commands.filter(c => c.kind === 'search').length)
+  assert.equal(stats.byFilter['file-list-v1']?.replaced, commands.filter(c => c.kind === 'files').length)
   const status = await fixture.gateway.status()
   const admitted = status.supportedFilterSpecs.flatMap(spec => spec.admission.availableTemplates ?? [])
   for (const entry of commands) assert.ok(admitted.includes(entry.templateId), entry.templateId)
@@ -4247,7 +4234,7 @@ test('large presentation cleanup pages a byte-exact full recovery through the re
     compactorConfig: { mode: 'active', filters: ['terminal-clean-v1'] },
     nativeToolAllow: ['pwsh', 'output_recall'],
     script: [
-      toolCallResponse('call-large-clean', 'pwsh', { command: 'docker logs container-a' }),
+      toolCallResponse('call-large-clean', 'pwsh', { command: TERMINAL_CLEAN_COMMAND }),
     ],
     pwshHandler: () => ({
       kind: 'foreground', exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 30_000,
@@ -4754,4 +4741,131 @@ test('stats resolves evaluation ownership after pending cache reads instead of r
     available: false,
     reason: 'ambiguous-session',
   })
+})
+
+test('Linux native DSH shell checks RTK scenarios against real stdout, exit codes and recovery', {
+  skip: SKIP_03 || (process.platform === 'linux' ? false : 'Linux coreutils and Git integration'),
+}, async t => {
+  const commands = [
+    ['git show HEAD', 'git-show-v1'],
+    ['git log -10', 'git-log-v1'],
+    ['git stash list', 'cli-report-v1'],
+    ['wc -lwm current/*.txt', 'cli-report-v1'],
+    ['diff -rq previous current', 'line-runs-v1'],
+    ['cat worker.log', 'line-runs-v1'],
+    ['head -n 30 worker.log', 'line-runs-v1'],
+    ['tail -n 30 worker.log', 'line-runs-v1'],
+    ['head -n 1 worker.log', null],
+    ['cat missing.log', null],
+    ['git show HEAD:source.js', null],
+    ['cat source.js', null],
+  ]
+  const prettier = await execFileAsync('prettier', ['--version'])
+    .then(({ stdout }) => stdout.startsWith('3.'), () => false)
+  if (prettier) commands.push(['prettier --check src', 'line-runs-stderr'])
+  const fixture = await makeRealCompactorHost(t, {
+    compactorConfig: { mode: 'active' },
+    nativeShell: { tool: 'bash', config: { maxOutputBytes: 128 * 1024, timeoutMs: 30_000 } },
+    nativeToolAllow: ['bash', 'output_recall'],
+    script: [
+      ...commands.map(([command], i) =>
+        toolCallResponse('native-output-' + i, 'bash', { description: 'Read generated example', command })),
+      textResponse('done'),
+    ],
+  })
+  const cwd = fixture.dir
+  const git = (...args) => execFileAsync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd })
+  const file = join(cwd, 'source.js')
+  await git('init', '-q', '-b', 'feature/checkout-mobile')
+  await git('config', 'user.email', 'compactor@example.test')
+  await git('config', 'user.name', 'Example')
+  for (let revision = 0; revision < 10; revision++) {
+    await writeFile(file, Array.from({ length: 85 }, (_, i) =>
+      'export const detail_' + i + ' = "revision-' + revision + '"\n').join(''))
+    await git('add', 'source.js')
+    await git('commit', '-q', '-m', 'revision-' + revision)
+  }
+  for (let i = 0; i < 16; i++) {
+    await writeFile(file, 'export default ' + i + '\n')
+    await git('stash', 'push', '-q', '-m', 'checkpoint-' + i)
+  }
+  await mkdir(join(cwd, 'previous'))
+  await mkdir(join(cwd, 'current'))
+  for (let i = 0; i < 56; i++) {
+    await writeFile(join(cwd, 'current', 'doc-' + i + '.txt'), 'x\n'.repeat(i ? 1 : 5000))
+  }
+  await writeFile(join(cwd, 'worker.log'), Array.from({ length: 75 }, (_, i) =>
+    'worker | waiting for the next operation in customer queue, step ' + i + '\n').join(''))
+  if (prettier) {
+    const reports = join(cwd, 'src', 'components', 'reports')
+    await mkdir(reports, {recursive: true})
+    for (let n = 0; n < 36; n++) {
+      await writeFile(join(reports, 'section-' + n + '.js'), 'export  const id=' + n + '\n')
+    }
+  }
+  await runTurn(fixture.agent, 'verify fixed read-only commands in a temporary project')
+  const results = fixture.agent.session.snapshotEvents()
+    .filter(event => event.type === 'tool/result')
+    .map(event => event.data.message.content[0].text)
+  assert.equal(results.length, commands.length)
+  const measurements = []
+  for (const [i, [command, filter]] of commands.entries()) {
+    const output = await execFileAsync('bash', ['-c', command], { cwd }).catch(error => error)
+    const { stdout, stderr, code: exitCode = 0 } = output
+    const original = renderForegroundText({ exitCode }, stdout, stderr)
+    const shown = results[i]
+    measurements.push([command, Buffer.byteLength(original), Buffer.byteLength(shown)])
+    if (!filter) {
+      assert.equal(shown, original, command)
+      continue
+    }
+    assert.ok(Buffer.byteLength(shown) < Buffer.byteLength(original), command + ' ' + shown.slice(0, 80))
+    if (filter === 'line-runs-stderr') {
+      assert.equal(exitCode, 1)
+      assert.equal(shown.startsWith(stdout + '[stderr]\n'), true)
+      assert.ok(shown.endsWith('[exit code: 1]'))
+      const packed = shown.slice(stdout.length + '[stderr]\n'.length, -'[exit code: 1]'.length)
+      assert.equal(decodeLines(packed), stderr, command)
+      assert.match(packed, /Code style issues found in 36 files/)
+      assert.doesNotMatch(shown, /output_recall/)
+    } else if (filter === 'line-runs-v1') {
+      const raw = decodeLines(shown.replace(/\[exit code: 1\]$/, ''))
+      assert.equal(raw, stdout, command)
+      if (exitCode === 1) assert.match(shown, /\[exit code: 1\]$/)
+      assert.doesNotMatch(shown, /output_recall/)
+    } else {
+      const id = /output_recall id=([a-f0-9]+)/.exec(shown)?.[1]
+      assert.ok(id, command)
+      const saved = JSON.parse(await readFile(join(fixture.sidecarDir, id + '.json'), 'utf8'))
+      assert.equal(saved.filter, filter, command)
+      assert.equal(selectFromSidecar(saved, 'full').text, original, command)
+    }
+  }
+  t.diagnostic('Native DSH messages ' + JSON.stringify(measurements))
+  const stats = await fixture.gateway.stats()
+  assert.equal(stats.replaced, commands.filter(([, filter]) => filter).length)
+  assert.equal(stats.insights.active.commands['git show'].count, 1)
+  assert.equal(stats.insights.active.kept.protected.count, 2)
+})
+
+test('direct PowerShell container logs preserve both streams without consuming quota', { skip: SKIP_03 }, async t => {
+  const out = 'waiting for worker pool readiness...\r\n'.repeat(140)
+  const err = 'backend | transient failure waiting for socket\r\n'.repeat(128) + 'ERROR: giving up\r\n'
+  const fixture = await makeRealCompactorHost(t, {
+    compactorConfig: {mode:'active', recall:{maxEntryBytes:4096}},
+    script: [toolCallResponse('duplex', 'pwsh', {command:'docker logs container-a'}), textResponse('done')],
+    pwshHandler: () => ({
+      kind:'foreground', exitCode:0, signal:null, timedOut:false, aborted:false, timeoutMs:30_000,
+      stdout:{text:out, truncated:false}, stderr:{text:err, truncated:false},
+    }),
+  })
+  await runTurn(fixture.agent, 'read both streams')
+  const shown = fixture.agent.session.snapshotEvents().find(e => e.type === 'tool/result').data.message.content[0].text
+  assert.doesNotMatch(shown, /output_recall/)
+  const [stdout, stderr] = shown.split('[stderr]\n')
+  assert.equal(decodeLines(stdout), out)
+  assert.equal(decodeLines(stderr), err)
+  const stats = await fixture.gateway.stats()
+  assert.equal(stats.byFilter['line-runs-v1'].replaced, 1)
+  assert.equal(stats.sidecar.count, 0)
 })

@@ -9,7 +9,7 @@ const clientSource = await readFile(new URL('../lib/client.js', import.meta.url)
 const exportMarker = 'exports.inject = pluginInject;'
 const instrumented = clientSource.replace(
   exportMarker,
-  `${exportMarker}\nexports.__compactor = { McpOverlay, McpTab, CompactorFace, Notice, Toggle, Btn, panelVisibility, formatCompactorBytes, compactorSavingsRate };`,
+  `${exportMarker}\nexports.__compactor = { McpOverlay, McpTab, CompactorFace, CompactorCommandCheck, Notice, Toggle, Btn, panelVisibility, formatCompactorBytes, compactorSavingsRate };`,
 )
 assert.notEqual(instrumented, clientSource, 'client export marker must stay current')
 
@@ -407,6 +407,39 @@ test('legacy filters do not enter writes and reselecting the current mode does n
   assert.equal(Object.hasOwn(request.expectedSettings, 'filters'), false)
 })
 
+test('per-command report separates mode, reasons, missing measurements and read-back cost', async (t) => {
+  const fx = loadClient()
+  const backend = createCompactorBackend({ mode: 'active' })
+  Object.assign(backend.state.stats, {
+    byMode: { active: { calls: 4 }, shadow: { calls: 1 } },
+    insights: {
+      active: {
+        commands: { pytest: { bytes: null, count: 1 }, 'git diff': { bytes: 8192, count: 2 } },
+        kept: { protected: { bytes: 54, count: 1 } },
+      },
+      shadow: { commands: { cargo: { count: 1, bytes: 512 } }, kept: {} },
+    },
+  })
+  const props = { call: backend.call }
+  const render = () => fx.react.__render(fx.CompactorFace, props)
+  render()
+  t.after(() => fx.react.__unmount(fx.CompactorFace))
+  await fx.react.__settle()
+  const tree = render()
+  const detail = [...walk(tree)].find(n => n.type === 'details')
+  assert.ok(detail)
+  assert.match(textOf(tree), /共观察 4 次调用/)
+  assert.match(textOf(detail), /各命令实际减少.*git diff.*8\.0 KB.*pytest.*—.*保留文件内容或指定格式.*54 B/)
+  assert.doesNotMatch(textOf(detail), /cargo|预计/)
+  const radio = [...walk(tree)].find(n => n.props?.role === 'radio' && textOf(n).includes('只观察'))
+  await radio.props.onClick()
+  await fx.react.__settle()
+  const shadow = textOf(render())
+  assert.match(shadow, /共观察 1 次调用/)
+  assert.match(shadow, /各命令预计减少.*cargo.*512 B/)
+  assert.doesNotMatch(shadow, /git diff|原样返回的输出/)
+})
+
 test('Active shows actual savings only and Shadow shows predictions only', async (t) => {
   const fx = loadClient()
   const backend = createCompactorBackend({ mode: 'active', filters: ['pytest-v1'] })
@@ -786,4 +819,105 @@ test('CompactorFace can sync saved settings without writing and keeps live state
   assert.equal([...walk(tree)].some(
     (node) => node.type === fx.Notice && node.props?.title === '运行状态与保存设置不一致',
   ), false)
+})
+
+
+test('command check is explicit, rejects unsafe input, forgets on close and ignores stale completions', async t => {
+  const fx = loadClient()
+  const checks = []
+  const props = {
+    platform: 'linux',
+    call(method, args) {
+      assert.equal(method, 'explainCommand')
+      return new Promise(resolve => checks.push({ args, resolve }))
+    },
+  }
+  const render = () => fx.react.__render(fx.CompactorCommandCheck, props)
+  const input = () => [...walk(render())].find(n => n.type === 'textarea')
+  const select = () => [...walk(render())].find(n => n.props?.options)
+  const button = () => [...walk(render())].find(n => n.type === fx.Btn)
+  const change = value => input().props.onChange({ target: { value } })
+  t.after(() => fx.react.__unmount(fx.CompactorCommandCheck))
+  assert.equal(button().props.disabled, true)
+  assert.equal(select().props.value, 'bash')
+  for (const invalid of ['a\nb', 'x'.repeat(4097)]) {
+    change(invalid)
+    assert.equal(button().props.disabled, true)
+    assert.match(textOf(render()), /4096/)
+  }
+  change('git diff')
+  assert.equal(checks.length, 0)
+  const first = button().props.onClick()
+  assert.equal(button().props.disabled, true)
+  assert.deepEqual({ ...checks[0].args }, { tool: 'bash', command: 'git diff' })
+  select().props.onChange({ target: { value: 'pwsh' } })
+  change('git diff --stat')
+  const second = button().props.onClick()
+  assert.equal(checks[1].args.tool, 'pwsh')
+  checks[1].resolve({ ok: true, state: 'protected' })
+  await second
+  checks[0].resolve({ ok: true, state: 'candidate', category: 'git' })
+  await first
+  assert.match(textOf(render()), /受保护，会保留原文/)
+  assert.doesNotMatch(textOf(render()), /已匹配「Git 输出」/)
+  change('pytest')
+  const third = button().props.onClick()
+  checks[2].resolve({ ok: true, state: 'candidate', category: 'test', mayRequireRecall: true })
+  await third
+  assert.match(textOf(render()), /已匹配「测试结果」。.*暂存和回读/)
+  change('echo private-data')
+  const fourth = button().props.onClick()
+  checks[3].resolve({ ok: false, error: 'do not expose private-data' })
+  await fourth
+  assert.match(textOf(render()), /暂时无法检查/)
+  assert.doesNotMatch(textOf(render()), /private-data/)
+  render().props.onToggle({ currentTarget: { open: false } })
+  assert.equal(input().props.value, '')
+  assert.doesNotMatch(textOf(render()), /暂时无法检查/)
+})
+
+
+test('period switch and trend downloads keep private metadata out and preserve negative or unknown values', async t => {
+  const fx = loadClient()
+  const backend = createCompactorBackend({ mode: 'active' })
+  const row = {
+    date: '2026-12-21', endDate: '2026-12-24', observed: true, activeCalls: 2, replaced: 1,
+    savedTokens: 123, netSavedBytes: -99, rawBytes: null, recallCalls: 1,
+    shadowCalls: 1, shadowMatches: 1, shadowSavedTokens: 56, shadowSavedBytes: 202,
+    path: '/private-data', rawCommand: '=dangerous', metrics: { activeEstimators: ['private-estimator'] },
+  }
+  backend.state.stats.weekly = [{ ...row, date: '=bad', endDate: '=bad', rawBytes: '=bad' }, row]
+  backend.state.stats.monthly = [{ ...row, date: '2026-12-01', savedTokens: null }]
+  const props = { call: backend.call }
+  const render = () => fx.react.__render(fx.CompactorFace, props)
+  const period = label => [...walk(render())].find(n => n.type === 'button' && n.props.children === label)
+  const download = kind => {
+    const a = [...walk(render())].find(n => n.type === 'a' && n.props.download?.endsWith('.' + kind))
+    assert.ok(a)
+    const body = decodeURIComponent(a.props.href.split(',')[1])
+    assert.doesNotMatch(body, /private|dangerous|=bad/)
+    return body
+  }
+  render()
+  t.after(() => fx.react.__unmount(fx.CompactorFace))
+  await fx.react.__settle()
+  period('按周').props.onClick()
+  assert.equal(period('按周').props['aria-pressed'], true)
+  assert.match(textOf(render()), /每周节省 Token.*本周 123/)
+  const rows = JSON.parse(download('json'))
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].start_date, null)
+  assert.equal(rows[1].net_saved_bytes, -99)
+  assert.equal(rows[1].raw_bytes, null)
+  assert.match(download('csv'), /active,weekly,2026-12-21,2026-12-24,2,1,,,,123,1,,,-99\r\n/)
+  period('按月').props.onClick()
+  assert.match(textOf(render()), /每月节省 Token/)
+  assert.equal(JSON.parse(download('json'))[0].estimated_saved_tokens, null)
+  await [...walk(render())].find(n => n.props?.role === 'radio' && textOf(n).includes('只观察')).props.onClick()
+  await fx.react.__settle()
+  assert.match(textOf(render()), /每月预计节省 Token/)
+  const forecast = JSON.parse(download('json'))[0]
+  assert.equal(forecast.estimated_saved_tokens, 56)
+  assert.equal(forecast.saved_bytes, 202)
+  assert.doesNotMatch(download('csv'), /active|net_saved_bytes|recall_request_bytes/)
 })

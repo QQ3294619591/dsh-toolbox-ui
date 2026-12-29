@@ -160,7 +160,13 @@ impl Format {
         if line.contains(['\r', '\n']) || reserved(line) {
             return None;
         }
-        if line.is_empty() {
+        // Git can interleave a literal notice with normal line-numbered hits.
+        // Keep that row byte for byte and close any active group on either side.
+        let binary_notice = matches!(self, Self::Search | Self::SearchColumn)
+            && line.strip_prefix("Binary file ")
+                .and_then(|s| s.strip_suffix(" matches"))
+                .is_some_and(|path| valid_path(path) && !after_drive(path).contains(':'));
+        if line.is_empty() || binary_notice {
             return Some(Row {
                 path: "",
                 prefix: "",

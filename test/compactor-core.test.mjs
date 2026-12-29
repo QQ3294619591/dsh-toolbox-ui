@@ -24,6 +24,10 @@ import {
 } from '../lib/compactor/registry.js'
 import { ToolboxConfigSchema } from '../lib/toolbox-config.js'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { renderForegroundText } from '../lib/compactor/post-execute.js'
+import { rtkScenarios } from '../test-support/rtk-scenarios.mjs'
+import { decodeNavigationDisplay } from '../test-support/release-evaluation/navigation-decoder.mjs'
+import { decodeLines } from '../test-support/line-runs-decoder.mjs'
 
 function makePytestFailures(count = 12) {
   const lines = [
@@ -147,6 +151,11 @@ test('CompactorAuditLog persists daily token savings across restarts without dou
     })
     await audit2.flush()
     const snap2 = audit2.snapshot(14)
+    assert.deepEqual(snap2.insights.active.commands, {
+      pytest: { count: 1, bytes: 3000 }, 'git diff': { count: 1, bytes: 800 },
+    })
+    assert.deepEqual(snap2.insights.shadow.commands, { MCP: { count: 1, bytes: 1000 } })
+    assert.doesNotMatch(JSON.stringify(snap2.insights), /list_prs|mcp__/)
     assert.equal(snap2.replaced, 2)
     assert.equal(snap2.savedTokens, 950)
     assert.equal(snap2.shadowSavedTokens, 250)
@@ -1353,7 +1362,7 @@ test('cross-layer filter registry parity: WASM manifest === core.wasm.json === J
       })),
       'JS registry FILTER_SPECS must match WASM manifest()',
     )
-    assert.equal(SUPPORTED_FILTERS.length, 30)
+    assert.equal(SUPPORTED_FILTERS.length, 34)
     const parsed = CompactorConfigSchema.parse({ mode: 'active', filters: [...SUPPORTED_FILTERS] })
     assert.deepEqual(parsed.filters, [...SUPPORTED_FILTERS])
   } finally {
@@ -2112,6 +2121,14 @@ function makeRealFixtures() {
     { filter: 'gh-cli-v1', stdout: ghPrOut, stderr: '', exitCode: 0, mustContain: ['gh-table (6 rows):', '#40 | feat: implement milestone 0', '#45 | feat: implement milestone 5'] },
     { filter: 'terraform-v1', stdout: terraformOut, stderr: '', exitCode: 0, mustContain: ['terraform-plan: 2 resource actions', '# aws_instance.web will be created', 'Plan: 1 to add, 1 to change, 0 to destroy.'] },
     { filter: 'json-toon-v1', stdout: toonJsonOut, stderr: '', exitCode: 0, mustContain: ['items[15]{', 'contributor_0', 'contributor_14'] },
+    { filter: 'git-show-v1', stdout: 'commit ' + 'd'.repeat(40) + '\nAuthor: Dev <dev@example.test>\nDate:   Tue Dec 29 09:04:00 2026 +0000\n\n    update core\n\n'
+      + diffLines.join('\n').replace('@@ -10,5 +10,35 @@', '@@ -9,0 +10,35 @@'),
+      stderr: '', exitCode: 0, mustContain: ['Author: Dev', 'update core', 'pnpm-lock.yaml', 'src/core.ts'] },
+    { filter: 'line-runs-v1', stdout: 'INFO: checking background task status\n'.repeat(28) + 'ERROR: disconnected',
+      stderr: '', exitCode: 0, mustContain: ['@repeat 28', 'checking background task status', 'ERROR: disconnected'] },
+    { filter: 'test-progress-v1', stdout: '.'.repeat(450) + '\nF\nFailures:\n  1) #lost\n451 examples, 1 failure',
+      stderr: '', exitCode: 1, mustContain: ['1) #lost', '451 examples, 1 failure'] },
+    { filter: 'cli-report-v1', stdout: chunkTable(), stderr: '', exitCode: 0, mustContain: ['module-0.js|app|1.0 kB', 'module-19.js|app|1.19 kB'] },
     {
       filter: 'terminal-clean-v1',
       stdout: [
@@ -2179,12 +2196,83 @@ test('presentation cleanup and ambiguous column tables never claim lossless outp
   }
 })
 
+function estimateToolMessage(text) {
+  return TokenMeter.prototype.estimateMessage({ role: 'tool', content: [{ type: 'text', text }] })
+}
+
+test('RTK 1.4.0 command scenarios reduce the final DSH display and retain the named facts', t => {
+  const cases = rtkScenarios(makeRealFixtures())
+  assert.equal(cases.length, 62)
+  assert.equal(new Set(cases.map(c => c.command)).size, cases.length)
+  const totals = { before: 0, after: 0, beforeTokens: 0, afterTokens: 0 }
+  const wasm = createWasmCompactor()
+  const issues = []
+  for (const { command, stdout, stderr, exitCode, mustContain } of cases) {
+    const source = { tool: 'bash', stdout, stderr, exitCode }
+    const match = matchCommandTemplate(source.tool, command, SUPPORTED_FILTERS)
+    const render = (out, err, hint) => renderForegroundText(source, out, err, hint)
+    const original = render(stdout, stderr)
+    assert.ok(match.matched, command)
+    const plan = planCompaction({
+      wasm, match, source, original, render, admissionContext: { hostVersion: '0.4.0-rc.1', platform: 'linux' },
+      config: { ...DEFAULT_COMPACTOR_CONFIG, mode: 'active' }, recallAvailable: true,
+      context: { sessionId: 'rtk-fixtures', callId: 'test', tool: source.tool },
+      sidecarCapacity: { known: true, availableBytes: DEFAULT_COMPACTOR_CONFIG.recall.maxTotalBytes },
+    })
+    if (plan.reason) {
+      issues.push([command, plan.reason])
+      continue
+    }
+    for (const fact of mustContain) if (!plan.text.includes(fact)) issues.push([command, 'missing ' + fact])
+    const beforeTokens = estimateToolMessage(original)
+    const afterTokens = estimateToolMessage(plan.text)
+    totals.before += Buffer.byteLength(original)
+    totals.after += plan.afterBytes
+    totals.beforeTokens += beforeTokens
+    totals.afterTokens += afterTokens
+    if (afterTokens >= beforeTokens) issues.push([command, { beforeTokens, afterTokens }])
+    assert.ok(plan.afterBytes < Buffer.byteLength(original), command)
+    if (exitCode !== 0) assert.ok(plan.text.endsWith('[exit code: ' + exitCode + ']'), command)
+    if (plan.prepared) {
+      const record = JSON.parse(plan.prepared.payload)
+      assert.equal(selectFromSidecar(record, 'full').text, original, command)
+      assert.match(plan.text, /recall: output_recall id=/, command)
+    } else {
+      assert.equal(plan.facts.lossless, true, command)
+      if (plan.fidelity === 'semantic') {
+        const result = plan.facts.format === 'json-compact' ? JSON.parse(plan.text) : decodeToonOracle(plan.text)
+        assert.deepEqual(result, JSON.parse(stdout), command)
+      } else {
+        assert.equal(plan.fidelity, 'byte-exact', command)
+        const marker = exitCode ? '[exit code: ' + exitCode + ']' : ''
+        const display = plan.text.slice(0, plan.text.length - marker.length)
+        const restored = plan.facts.format === 'table-padding'
+          ? display.slice(display.indexOf('\n') + 1).replace(/~(\d+)~/g, (_, n) => ' '.repeat(Number(n)))
+          : plan.filter === 'line-runs-v1' ? decodeLines(display) : decodeNavigationDisplay(display)
+        assert.equal(restored + marker, original, command)
+      }
+    }
+    if (process.env.COMPACTOR_RTK_DETAILS === '1') {
+      t.diagnostic(JSON.stringify({
+        command, exitCode, filter: plan.filter, fidelity: plan.fidelity,
+        before: Buffer.byteLength(original), after: plan.afterBytes, beforeTokens, afterTokens,
+        recoveryChecked: plan.prepared ? 'full' : plan.fidelity,
+      }))
+    }
+  }
+  wasm.dispose()
+  t.diagnostic('DSH example messages (constructed fixtures only) ' + JSON.stringify(totals))
+  assert.deepEqual(issues, [])
+})
+
+function chunkTable() {
+  return 'Initial chunk files | Names | Raw size\n' + Array.from({ length: 20 }, (_, i) =>
+    'module-' + i + '.js' + ' '.repeat(30) + '| app      | 1.' + i + ' kB').join('\n')
+}
+
 test('all filters preserve hard facts and reduce estimated tokens under @deepseek-ai/dsh-token-meter', () => {
   const wasm = createWasmCompactor()
-  const estimate = (text) => TokenMeter.prototype.estimateMessage({
-    role: 'tool',
-    content: [{ type: 'text', text }],
-  })
+  const estimate = estimateToolMessage
   try {
     const fixtures = makeRealFixtures()
     assert.equal(fixtures.length, SUPPORTED_FILTERS.length)
@@ -2299,7 +2387,7 @@ test('json-toon-v1 roundtrip oracle verifies 100% semantic JSON equivalence and 
 })
 
 test('declarative command matcher supports navigation, runner unwrapping, package scripts, and flag bypasses', () => {
-  const semanticOnly = SUPPORTED_FILTERS.filter((id) => id !== 'terminal-clean-v1' && id !== 'json-toon-v1')
+  const semanticOnly = SUPPORTED_FILTERS.filter((id) => !['terminal-clean-v1', 'line-runs-v1', 'json-toon-v1'].includes(id))
   const expectedMatches = [
     ['node --test test/a.test.mjs', 'node-test-v1'],
     ['npx vitest run', 'vitest-v1'],
@@ -2408,7 +2496,10 @@ test('declarative command matcher supports navigation, runner unwrapping, packag
 
   // With terminal-clean-v1 enabled: chains/pipes/unlisted CLIs route to fallback, while file readers and job_output stay protected.
   const withGeneric = SUPPORTED_FILTERS.filter((id) => id !== 'json-toon-v1')
-  assert.equal(matchCommandTemplate('pwsh', 'docker logs container-a', withGeneric).filter, 'terminal-clean-v1')
+  assert.deepEqual(matchCommandTemplate('pwsh', 'docker logs container-a', withGeneric).filters,
+    ['line-runs-v1', 'terminal-clean-v1'])
+  assert.equal(matchCommandTemplate('pwsh', 'echo start && docker logs container-a', withGeneric).filter, 'terminal-clean-v1')
+  assert.equal(matchCommandTemplate('pwsh', 'docker logs container-a | Out-String', withGeneric).matched, false)
   assert.equal(matchCommandTemplate('pwsh', 'mvn test && echo done', withGeneric).filter, 'terminal-clean-v1')
   assert.equal(matchCommandTemplate('pwsh', 'pytest -q | Select-Object -Last 20', withGeneric).filter, 'terminal-clean-v1')
   assert.deepEqual(matchCommandTemplate('job_output', undefined, withGeneric), {

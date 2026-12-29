@@ -39,10 +39,20 @@ node --test --test-timeout=60000 test/docs-parity.test.mjs test/package-contract
 先按涉及的入口选取测试。以下命令覆盖当前精简、三语与主题用例，直接使用随包 WASM。
 
 ```sh
-node --test --test-timeout=60000 test/compactor-host.test.mjs test/compactor-recovery.test.mjs test/compactor-routing.test.mjs test/compactor-core.test.mjs test/compactor-navigation.test.mjs test/compactor-client.test.mjs test/client-i18n.test.mjs test/theme-contract.test.mjs
+node --test --test-timeout=60000 test/compactor-host.test.mjs test/compactor-recovery.test.mjs test/compactor-routing.test.mjs test/compactor-core.test.mjs test/compactor-extended.test.mjs test/compactor-navigation.test.mjs test/compactor-client.test.mjs test/client-i18n.test.mjs test/theme-contract.test.mjs
 ```
 
 对齐 [compactor-cli](.github/workflows/ci.yml) 时在命令环境设置 `COMPACTOR_CLI_CI=1`，强制检查平台所需 CLI，并把 `compactor-routing.test.mjs` 纳入必测路径；Windows 缺少 pwsh 时直接失败。Windows、Linux、macOS 均用 Git 和 rg，Windows 另用 pwsh，Linux 与 macOS 另用 grep 和 Bash。真实 CLI 经前台夹具进入 AgentLoop 的验证与原生宿主 Shell 实测分开保留：后者的 `compactor-host` 对照直接挂载 `@deepseek-ai/dsh-tool-pwsh` / `@deepseek-ai/dsh-tool-bash`、执行器、Shell 环境和工作目录服务，以关闭模式消息作参照；七项导航操作的成功、稀疏、失败、未知和受保护样本清单在 `compactor-routing.test.mjs` 中校验。
+
+定向复核新增场景可用以下命令。第一条使用 62 个固定样例和 DSH 的最终展示渲染器，校验关键事实、退出码、估算 Token，以及完整回读、可逆解码或 JSON 等价。它不需要安装 RTK 或调用模型。设置环境变量 `COMPACTOR_RTK_DETAILS=1` 可逐条输出规则、保真级别、字节和 Token 估算。
+
+```sh
+node --test --test-timeout=60000 --test-name-pattern="RTK 1.4.0" test/compactor-core.test.mjs
+node --test --test-timeout=60000 test/compactor-extended.test.mjs
+cargo test --locked --manifest-path crates/compactor-core/Cargo.toml
+```
+
+在 Linux、Bash、DSH 0.4.0-rc.1 上，`compactor-host.test.mjs` 另跑临时项目原生命令，核对真实最终展示。`fd`、`ast-grep` 或 Prettier 3 在 PATH 上时，分别自动追加文件清单、结构搜索和失败诊断。只统计实际运行的命令。参考 [ADR 0032](docs/adr/0032-rtk-command-coverage.md)。
 
 全量测试、宿主矩阵或大批量评测前按协作规则先说明耗时及费用并取得同意。
 

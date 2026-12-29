@@ -1,5 +1,6 @@
 pub mod cargo_check_v1;
 pub mod cargo_test_v1;
+pub mod cli_report_v1;
 pub mod docker_v1;
 pub mod dotnet_test_v1;
 pub mod eslint_v1;
@@ -15,6 +16,7 @@ pub mod js_lint_v1;
 pub mod json_toon_v1;
 pub mod jvm_test_v1;
 pub mod kubectl_v1;
+pub mod line_runs_v1;
 pub mod native_build_v1;
 pub mod navigation_v1;
 pub mod node_test_v1;
@@ -24,6 +26,7 @@ pub mod python_types_v1;
 pub mod ruff_v1;
 pub mod terminal_clean_v1;
 pub mod terraform_v1;
+pub mod test_progress_v1;
 pub mod tsc_v1;
 pub mod vitest_v1;
 pub mod web_build_v1;
@@ -61,6 +64,10 @@ pub const SUPPORTED_FILTERS: &[&str] = &[
     "terminal-clean-v1",
     "search-paths-v1",
     "file-list-v1",
+    "line-runs-v1",
+    "git-show-v1",
+    "test-progress-v1",
+    "cli-report-v1",
 ];
 
 const TEST_SELECTORS: &[&str] = &["test:<name>", "lines:<start>:<count>", "grep:<text>", "tail:<n>"];
@@ -112,6 +119,10 @@ pub fn manifest() -> CoreManifest {
             FilterManifestItem { id: "terminal-clean-v1", category: "generic", default_selector: "tail:80", selectors: GENERIC_SELECTORS },
             FilterManifestItem { id: "search-paths-v1", category: "navigation", default_selector: "", selectors: &[] },
             FilterManifestItem { id: "file-list-v1", category: "navigation", default_selector: "", selectors: &[] },
+            FilterManifestItem { id: "line-runs-v1", category: "generic", default_selector: "", selectors: &[] },
+            FilterManifestItem { id: "git-show-v1", category: "git", default_selector: "file:<path>", selectors: DIFF_SELECTORS },
+            FilterManifestItem { id: "test-progress-v1", category: "test", default_selector: "tail:80", selectors: GENERIC_SELECTORS },
+            FilterManifestItem { id: "cli-report-v1", category: "build", default_selector: "lines:1:120", selectors: GENERIC_SELECTORS },
         ],
     }
 }
@@ -148,6 +159,7 @@ pub fn dispatch_with_variant(request: &TransformRequest, variant: Option<&str>) 
         "kubectl-v1" => kubectl_v1::apply(request),
         "gh-cli-v1" => gh_cli_v1::apply(request),
         "terraform-v1" => terraform_v1::apply(request),
+        "json-toon-v1" if variant == Some("api-json") => json_toon_v1::api_response(request),
         "json-toon-v1" => json_toon_v1::apply(request),
         "terminal-clean-v1" => terminal_clean_v1::apply(request),
         "search-paths-v1" => navigation_v1::apply(
@@ -160,7 +172,12 @@ pub fn dispatch_with_variant(request: &TransformRequest, variant: Option<&str>) 
                 navigation_v1::Format::Search
             },
         ),
+        "file-list-v1" if variant == Some("ls-names") => navigation_v1::apply_ls(request),
         "file-list-v1" => navigation_v1::apply(request, navigation_v1::Format::Files),
+        "line-runs-v1" => line_runs_v1::apply(request, variant),
+        "git-show-v1" => git_diff_v1::apply_show(request),
+        "test-progress-v1" => test_progress_v1::apply(request, variant),
+        "cli-report-v1" => cli_report_v1::apply(request, variant),
         other => TransformResponse::keep(other, format!("unknown-filter:{other}")),
     }
 }

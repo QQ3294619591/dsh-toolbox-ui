@@ -226,6 +226,33 @@ const NAVIGATION_SAMPLE_CATEGORIES = ['success', 'sparse', 'failure', 'unknown',
 // routable and are expected to produce non-clean output; unknown and protected samples must
 // never enter a path transform.
 const NAVIGATION_SAMPLE_MATRIX = {
+  'ast-grep run': {
+    tool: 'bash', filter: 'search-paths-v1', templateId: 'ast-grep:search', kind: 'search',
+    success: "ast-grep run -l ts -p 'export const $A = $B' src",
+    sparse: "ast-grep -p 'needle' index.js", failure: "ast-grep run -p 'needle' missing",
+    unknown: 'ast-grep run -p "$query" src', protected: 'ast-grep run -p needle --json',
+  },
+  find: {
+    tool: 'bash', filter: 'file-list-v1', templateId: 'find:files', kind: 'files',
+    success: "find src -type f -name '*.ts'", sparse: 'find src/index.ts', failure: 'find missing',
+    unknown: 'find "$root" -type f', protected: 'find . -print0',
+  },
+  fd: {
+    tool: 'bash', filter: 'file-list-v1', templateId: 'fd:files', kind: 'files',
+    success: 'fd -t f -e js . src', sparse: 'fd target.ts', failure: 'fd . missing',
+    unknown: 'fd "$query"', protected: 'fd --exec cat',
+  },
+  ls: {
+    tool: 'bash', filter: 'file-list-v1', templateId: 'ls:files', kind: 'files',
+    success: 'ls -1 src/*.ts', sparse: 'ls package.json', failure: 'ls missing',
+    unknown: 'ls "$dir"', protected: 'ls --zero',
+  },
+  'git ls-tree --name-status': {
+    tool: 'bash', filter: 'file-list-v1', templateId: 'git:ls-tree-names', kind: 'files',
+    success: 'git ls-tree -r --name-status HEAD', sparse: 'git ls-tree --name-only HEAD',
+    failure: 'git ls-tree --name-status missing', unknown: 'git ls-tree --name-status "$rev"',
+    protected: 'git ls-tree -rz --name-status HEAD',
+  },
   'rg -n': {
     tool: 'pwsh',
     filter: 'search-paths-v1',
@@ -305,7 +332,7 @@ const NAVIGATION_SAMPLE_MATRIX = {
   },
 }
 
-test('seven verified navigation operations each carry success, sparse, failure, unknown, and protected samples', () => {
+test('verified navigation operations each carry success, sparse, failure, unknown, and protected samples', () => {
   const verified = ['search-paths-v1', 'file-list-v1']
     .flatMap((filter) => getFilterSpec(filter).verification.operations)
   assert.deepEqual(Object.keys(NAVIGATION_SAMPLE_MATRIX).sort(), verified.sort())

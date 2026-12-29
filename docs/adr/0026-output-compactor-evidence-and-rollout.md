@@ -1,6 +1,6 @@
 # 面向多用户的输出精简计划，首版覆盖跨平台搜索、文件清单与 Git 信息保留
 
-Status: accepted（架构、范围与正确性要求有效；发布表中自造的百分比、项目数和 p95 硬门槛由 [0029](0029-release-by-real-effect-and-correctness.md) 取代。当前已发布行为见 [0030](0030-compactor-mode-owns-builtins.md) 与[输出精简设计](../output-compactor-design.md)，验证入口见 `tools.md` 和 CI。）
+Status: accepted（架构、范围与正确性要求有效；发布表中自造的百分比、项目数和 p95 硬门槛由 [0029](0029-release-by-real-effect-and-correctness.md) 取代。首版范围中的部分命令、只读日志例外与 Linux 导航证据由 [0032](0032-rtk-command-coverage.md) 扩展。当前已发布行为见 [0030](0030-compactor-mode-owns-builtins.md) 与[输出精简设计](../output-compactor-design.md)，验证入口见 `tools.md` 和 CI。）
 
 收益基线为 v2.3.0。延续 [0020 的宿主边界](0020-output-compactor-architecture.md)与 [0022 的过滤器分组](0022-oss-filter-families-and-toon.md)。下文的首版范围、技术选择与[发布验收](#发布验收)描述预期行为，历史测量只用于解释取舍。
 

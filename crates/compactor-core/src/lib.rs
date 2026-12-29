@@ -5,12 +5,21 @@ pub mod protocol;
 
 use protocol::{MAX_INPUT_BYTES, PROTOCOL_VERSION, TransformRequest, TransformResponse};
 
+// Match the optional command discriminator in the same pass as both streams.
+// Keep it out of the filter input so only explicit dispatch can select a variant.
+#[derive(serde::Deserialize)]
+struct Envelope {
+    #[serde(flatten)]
+    request: TransformRequest,
+    variant: Option<String>,
+}
+
 pub fn transform_bytes(input: &[u8]) -> Vec<u8> {
     let response = if input.len() > MAX_INPUT_BYTES {
         TransformResponse::keep("", format!("input-exceeds-limit:{}", MAX_INPUT_BYTES))
     } else {
-        match serde_json::from_slice::<TransformRequest>(input) {
-            Ok(request) => {
+        match serde_json::from_slice::<Envelope>(input) {
+            Ok(Envelope { request, variant }) => {
                 if request.protocol != PROTOCOL_VERSION {
                     TransformResponse::keep(
                         request.filter,
@@ -20,16 +29,6 @@ pub fn transform_bytes(input: &[u8]) -> Vec<u8> {
                         ),
                     )
                 } else {
-                    let variant = if matches!(
-                        request.filter.as_str(),
-                        "search-paths-v1" | "file-list-v1"
-                    ) {
-                        serde_json::from_slice::<serde_json::Value>(input)
-                            .ok()
-                            .and_then(|value| value.get("variant").and_then(|v| v.as_str()).map(str::to_owned))
-                    } else {
-                        None
-                    };
                     filters::dispatch_with_variant(&request, variant.as_deref())
                 }
             }
@@ -220,7 +219,7 @@ mod tests {
         for (item, expected_id) in filters.iter().zip(crate::filters::SUPPORTED_FILTERS.iter()) {
             assert_eq!(item["id"].as_str(), Some(*expected_id));
             assert!(!item["category"].as_str().unwrap_or("").is_empty());
-            if matches!(*expected_id, "search-paths-v1" | "file-list-v1") {
+            if matches!(*expected_id, "search-paths-v1" | "file-list-v1" | "line-runs-v1") {
                 assert_eq!(item["defaultSelector"], "");
                 assert_eq!(item["selectors"], json!([]));
             } else {

@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "protocol": 1,
   "target": "wasm32-unknown-unknown",
-  "bytes": 358408,
-  "sha256": "82cf7114b2486de7cc8cb7c1db5a1e641a40b09f94b213222df912622668ed29",
+  "bytes": 403440,
+  "sha256": "bdd9738fa914eb3eb0eb28a140d656ddc0ba79a8c22457b7dc0306b925a30567",
   "filters": [
     {
       "id": "pytest-v1",
@@ -319,6 +319,46 @@
       "category": "navigation",
       "defaultSelector": "",
       "selectors": []
+    },
+    {
+      "id": "line-runs-v1",
+      "category": "generic",
+      "defaultSelector": "",
+      "selectors": []
+    },
+    {
+      "id": "git-show-v1",
+      "category": "git",
+      "defaultSelector": "file:<path>",
+      "selectors": [
+        "file:<path>",
+        "file:#<n>",
+        "hunk:<path>:<n>",
+        "hunk:#<n>:<m>",
+        "lines:<start>:<count>",
+        "grep:<text>",
+        "tail:<n>"
+      ]
+    },
+    {
+      "id": "test-progress-v1",
+      "category": "test",
+      "defaultSelector": "tail:80",
+      "selectors": [
+        "lines:<start>:<count>",
+        "grep:<text>",
+        "tail:<n>"
+      ]
+    },
+    {
+      "id": "cli-report-v1",
+      "category": "build",
+      "defaultSelector": "lines:1:120",
+      "selectors": [
+        "lines:<start>:<count>",
+        "grep:<text>",
+        "tail:<n>"
+      ]
     }
   ]
 }

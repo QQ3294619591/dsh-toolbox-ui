@@ -36,8 +36,43 @@ fn parsed_members(value: &Value) -> usize {
     }
 }
 
+// Only called after JSON parsing and duplicate-member checks. Compact the
+// source directly: reserializing a Value can reorder keys, normalize escapes,
+// change negative zero or rewrite exponents in opaque provider responses.
+fn compact_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if !quoted && matches!(c, ' ' | '\n' | '\r' | '\t') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn apply(request: &TransformRequest) -> TransformResponse {
-    let trimmed = request.stdout.trim();
+    encode(request, false)
+}
+
+pub fn api_response(request: &TransformRequest) -> TransformResponse {
+    if request.exit_code != Some(0) || !request.stderr.is_empty()
+        || !matches!(request.tool.as_str(), "bash" | "pwsh")
+    {
+        return TransformResponse::keep(&request.filter, "non-clean-output");
+    }
+    encode(request, true)
+}
+
+fn encode(request: &TransformRequest, api: bool) -> TransformResponse {
+    let trimmed = request.stdout.trim_matches([' ', '\t', '\r', '\n']);
     if trimmed.is_empty() {
         return TransformResponse::keep(&request.filter, "empty-stdout");
     }
@@ -52,7 +87,17 @@ pub fn apply(request: &TransformRequest) -> TransformResponse {
     if source_members(trimmed) != parsed_members(&value) {
         return TransformResponse::keep(&request.filter, "duplicate-json-key");
     }
-    let Some((encoded, stats)) = encode_toon(&value) else {
+    let (encoded, facts) = if let Some((toon, stats)) = encode_toon(&value) {
+        (toon, json!({
+            "lossless": true,
+            "format": "toon-v1",
+            "tables": stats.tables_encoded,
+            "rows": stats.total_table_rows,
+            "columns": stats.total_table_cols,
+        }))
+    } else if api {
+        (compact_json(trimmed), json!({"lossless": true, "format": "json-compact"}))
+    } else {
         return TransformResponse::keep(&request.filter, "no-uniform-table");
     };
     let before = request.stdout.len();
@@ -67,13 +112,7 @@ pub fn apply(request: &TransformRequest) -> TransformResponse {
         request,
         encoded,
         request.stderr.clone(),
-        json!({
-            "lossless": true,
-            "format": "toon-v1",
-            "tables": stats.tables_encoded,
-            "rows": stats.total_table_rows,
-            "columns": stats.total_table_cols,
-        }),
+        facts,
         Vec::new(),
     )
 }
